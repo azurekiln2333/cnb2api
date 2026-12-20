@@ -14,6 +14,7 @@
 //         reasoning_content → thinking 块回传；document/未知块降级占位符保序
 
 import { UsageCapture, captureUsage } from './usage-normalize.mjs';
+import { reasoningEffort } from './reasoning.mjs';
 
 const STOP_REASON_MAP = {
   'stop': 'end_turn',
@@ -76,6 +77,8 @@ export function fromAnthropicRequest(body) {
     stream: body.stream === true,
     max_tokens: body.max_tokens ?? 4096,
   };
+  const effort = reasoningEffort(body, body.output_config?.effort);
+  if (effort !== undefined) out.reasoning_effort = effort;
   if (body.temperature !== undefined) out.temperature = body.temperature;
   if (body.top_p !== undefined) out.top_p = body.top_p;
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) out.stop = body.stop_sequences;
