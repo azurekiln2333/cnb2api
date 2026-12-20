@@ -23,7 +23,7 @@ const mockServer = http.createServer((req, res) => {
   req.on('data', (c) => (body += c));
   req.on('end', () => {
     const parsed = JSON.parse(body);
-    upstreamState.lastBody = parsed; // 捕获打向上游的出站请求体（剥除类断言用）
+    upstreamState.lastBody = parsed; // 捕获打向上游的请求体
 
     if (['mock-cache-usage', 'mock-usage-abort', 'mock-usage-client-cancel'].includes(parsed.model)) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -479,36 +479,31 @@ test('sseTail 收尾 flush：末 chunk 无换行结尾仍提取 usage', async ()
   assert.ok(after.completion >= before.completion + 3, 'completion must include tail-flushed usage');
 });
 
-test('reasoning_effort 出站剥除（真机教训：触发上游 thinking 变体后推理耗尽 max_tokens，content 永不产出）', async () => {
-  // 上游退化形态实测（2026-10-04 生产抓帧）：带 reasoning_effort 的请求命中
-  // thinking 变体 → 全部输出进 reasoning_content、content=[]、finish_reason=length，
-  // 客户端收到的是"思考块"而非答案。上游网关无正确开关可配，出站统一剥除最稳。
-  const r = await chat({
-    model: 'mock-model',
-    messages: [{ role: 'user', content: 'hi' }],
-    stream: false,
-    reasoning_effort: 'medium',
-  });
-  assert.equal(r.status, 200);
-  await r.json();
-  assert.equal(upstreamState.lastBody.reasoning_effort, undefined, 'reasoning_effort must be stripped from the upstream request');
-  // 客户端侧原始参数不受影响是天然成立（我们只改出站体）；这里同时断言其他字段原样透传
-  assert.equal(upstreamState.lastBody.model, 'mock-model');
-  assert.equal(upstreamState.lastBody.temperature, undefined);
-
-  // reasoning_content 响应参数（OpenAI o1 风格 reasoning: {effort}）同理剥除
-  await chat({ model: 'mock-model', messages: [], stream: false, reasoning: { effort: 'high' } });
-  assert.equal(upstreamState.lastBody.reasoning, undefined, 'reasoning object must be stripped too');
-  // enable_thinking / thinking（部分网关的思考开关命名）同样不外泄
-  await chat({ model: 'mock-model', messages: [], stream: false, enable_thinking: true, thinking: { type: 'enabled' } });
-  assert.equal(upstreamState.lastBody.enable_thinking, undefined);
-  assert.equal(upstreamState.lastBody.thinking, undefined);
-
-  // 流式路径同一剥除（真实 CPA 渠道链走的是流式）：共享同一 fetch 出站点，
-  // 断言钉住流式分支防未来重构把剥除挪进分支
-  await chat({ model: 'mock-model', messages: [], stream: true, reasoning_effort: 'high' });
-  assert.equal(upstreamState.lastBody.reasoning_effort, undefined, 'streaming path must strip too');
-  assert.equal(upstreamState.lastBody.stream, true);
+test('Chat forwards explicit reasoning effort without changing the token limit', async () => {
+  for (const [options, expected] of [
+    [{ reasoning_effort: 'medium', max_tokens: 256 }, 'medium'],
+    [{ reasoning: { effort: 'high', summary: 'auto' }, max_completion_tokens: 8192 }, 'high'],
+    [{ stream: true, reasoning_effort: 'xhigh' }, 'xhigh'],
+    [{ reasoning_effort: 'none', reasoning: { effort: 'high' } }, 'none'],
+    [{}, undefined],
+    [{ reasoning: { summary: 'auto' }, thinking: { type: 'enabled' }, enable_thinking: true }, undefined],
+    [{ reasoning_effort: false, reasoning: { effort: {} } }, undefined],
+  ]) {
+    const r = await chat({ model: 'mock-model', messages: [{ role: 'user', content: 'hi' }], ...options });
+    assert.equal(r.status, 200);
+    await r.text();
+    const body = upstreamState.lastBody;
+    assert.equal(body.reasoning_effort, expected);
+    assert.equal(body.reasoning, undefined);
+    assert.equal(body.enable_thinking, undefined);
+    assert.equal(body.thinking, undefined);
+    assert.equal(body.max_tokens, options.max_tokens);
+    assert.equal(body.max_completion_tokens, options.max_completion_tokens);
+    assert.equal(body.model, 'mock-model');
+    assert.equal(body.temperature, undefined);
+    assert.equal(body.stream, true);
+    assert.equal(body.stream_options.include_usage, true);
+  }
 });
 
 test('超时环境变量非法值 → 启动即拒（fail-fast，回归：NaN 曾使 setTimeout 按 0ms 触发、每条流瞬间 abort）', async () => {
@@ -575,12 +570,13 @@ test('上游回退：主上游 404 → 自动重发到回退上游并正常返�
     const r = await fetch(`http://127.0.0.1:${FALLBACK_PROXY_PORT}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KEY}` },
-      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'hi' }], stream: false, reasoning_effort: 'low' }),
     });
     assert.equal(r.status, 200, 'fallback response should be served transparently');
     const j = await r.json();
     assert.equal(j.choices[0].message.content, 'from-fallback');
     assert.equal(fallbackState.hit, 1, 'fallback upstream should be hit exactly once');
+    assert.equal(fallbackState.body.reasoning_effort, 'low');
     assert.equal(fallbackState.body.stream, true, 'retry must reuse the same (stream-forced) body');
   } finally {
     p.kill('SIGTERM');

@@ -212,12 +212,7 @@ test('宽容校验：真机客户端的规范外载荷不 400（system role 教�
   assert.equal(badImage.messages[0].content, '[image: unsupported source]go');
 });
 
-test('请求转换：thinking 请求参数不泄漏出站（真机教训：触发上游 thinking 变体 → 推理耗尽 max_tokens，content 永不产出）', () => {
-  // claude code 会带 thinking: {type:"enabled", budget_tokens:...}；上游 OpenAI 端点
-  // 侧 reasoning_effort 等思考开关会切到 thinking 变体，而该变体把推理计入
-  // max_tokens 预算，硬 prompt 下 reasoning 吃满预算 → finish_reason=length、
-  // content=[]（2026-10-04 生产抓帧 {'reasoning_only':1024,'empty':2}）。
-  // 请求侧丢弃是唯一稳妥策略，与 thinking 块丢弃同一哲学。
+test('Messages preserves explicit effort and omits protocol-specific thinking controls', () => {
   const out = fromAnthropicRequest({
     model: 'claude-sonnet-4-5',
     max_tokens: 100,
@@ -228,12 +223,17 @@ test('请求转换：thinking 请求参数不泄漏出站（真机教训：触�
     messages: [{ role: 'user', content: 'hi' }],
   });
   assert.equal(out.thinking, undefined);
-  assert.equal(out.reasoning_effort, undefined);
+  assert.equal(out.reasoning_effort, 'medium');
   assert.equal(out.reasoning, undefined);
   assert.equal(out.enable_thinking, undefined);
   // 非思考字段不受影响
   assert.equal(out.max_tokens, 100);
   assert.equal(out.messages.length, 1);
+
+  const messages = [{ role: 'user', content: 'hi' }];
+  assert.equal(fromAnthropicRequest({ messages, reasoning: { effort: 'low' } }).reasoning_effort, 'low');
+  assert.equal(fromAnthropicRequest({ messages, thinking: { type: 'enabled' } }).reasoning_effort, undefined);
+  assert.equal(fromAnthropicRequest({ messages, output_config: { effort: ' ' } }).reasoning_effort, undefined);
 });
 
 // ---------------------------------------------------------------------------
@@ -392,12 +392,14 @@ let MOCK_PORT = 0;
 const PROXY_PORT = 19122;
 const STATE_PATH = join(tmpdir(), `cnb2api-anthropic-models-${process.pid}.json`);
 const KEY = 'test-key-12345';
+let lastUpstreamBody;
 
 const mockServer = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
     const parsed = JSON.parse(body);
+    lastUpstreamBody = parsed;
     // 断言：打到上游的一定是 OpenAI 格式（翻译正确性）
     assert.ok(Array.isArray(parsed.messages));
     assert.equal(parsed.stream, true);
@@ -458,6 +460,19 @@ function postMessages(body, headers = {}) {
     body: JSON.stringify(body),
   });
 }
+
+test('Messages forwards output_config.effort through the final Chat request', async () => {
+  const res = await postMessages({
+    model: 'claude-x', max_tokens: 512, messages: [{ role: 'user', content: 'hi' }],
+    output_config: { effort: 'high' }, thinking: { type: 'adaptive' }, stream: true,
+  }, { 'x-api-key': KEY });
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /message_stop/);
+  assert.equal(lastUpstreamBody.reasoning_effort, 'high');
+  assert.equal(lastUpstreamBody.max_tokens, 512);
+  assert.equal(lastUpstreamBody.output_config, undefined);
+  assert.equal(lastUpstreamBody.thinking, undefined);
+});
 
 test('E2E 非流式：/v1/messages 返回 Anthropic message 对象', async () => {
   const res = await postMessages({ model: 'claude-x', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }, { 'x-api-key': KEY });
