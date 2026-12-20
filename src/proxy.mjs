@@ -5,19 +5,16 @@ import { aggregate, sseEvents } from './sse.mjs';
 import { record as recordUsage, fromUpstream } from './usage.mjs';
 import { UsageCapture } from './usage-normalize.mjs';
 import { observe as observeModel } from './models.mjs';
+import { reasoningEffort } from './reasoning.mjs';
 
-// 出站请求剥除思考开关：带 reasoning_effort 等思考参数时上游路由到 thinking 变体，
-// 而该变体把推理阶段也计入 max_tokens——推理吃满预算后 finish_reason=length、
-// content 全空（答案永不生成，真机实测 2048/8192 token 必现）。上游无正确开关可配，
-// 出站统一剥除、锁定非 thinking 变体（与 /v1/messages 请求侧丢弃 thinking 块同一策略）。
-// 表驱动：上游若引入新的思考开关命名，往这张表加一项即可。
-const REASONING_TRIGGERS = ['reasoning_effort', 'reasoning', 'enable_thinking', 'thinking'];
-
-function stripReasoningTriggers(payload) {
-  if (!REASONING_TRIGGERS.some((k) => k in payload)) return payload;
-  const out = { ...payload };
-  for (const k of REASONING_TRIGGERS) delete out[k];
-  return out;
+// 只转发客户端明确指定的强度。旧式思考开关不单独启用推理，避免耗尽正文预算。
+function upstreamPayload(payload) {
+  const { reasoning_effort, reasoning, enable_thinking, thinking, ...body } = payload;
+  const effort = reasoningEffort(payload);
+  if (effort !== undefined) body.reasoning_effort = effort;
+  body.stream = true;
+  body.stream_options = { ...payload.stream_options, include_usage: true };
+  return body;
 }
 
 // 主上游明确「这条路径不可用」时值得换端点重试（401/403/404：IDE 端点未开通、
@@ -56,8 +53,7 @@ export async function forward({ reqId, payload, wantStream, res, transform, upst
   res.on('close', () => { if (!res.writableEnded) abortUpstream(); });
 
   const timer = setTimeout(abortUpstream, config.upstreamTimeoutMs);
-  const requestBody = JSON.stringify({ ...stripReasoningTriggers(payload), stream: true,
-    stream_options: { ...payload.stream_options, include_usage: true } });
+  const requestBody = JSON.stringify(upstreamPayload(payload));
   let up;
   try {
     up = await callUpstream(up0.url, requestBody, ac.signal);
