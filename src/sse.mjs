@@ -1,5 +1,6 @@
 // SSE 解析 + 非流式聚合（完整 OpenAI chat.completion 组装）
 import { log } from './log.mjs';
+import { UsageCapture } from './usage-normalize.mjs';
 
 // 逐行驱动：把 SSE 文本行流解析成 data 事件
 export function sseEvents(text, onEvent) {
@@ -20,14 +21,15 @@ export function sseEvents(text, onEvent) {
 export function aggregate(text) {
   let id = 'chatcmpl-cnb-proxy', model = 'unknown', created = Math.floor(Date.now() / 1000);
   let content = '', reasoning = '';
-  let finishReason = null, usage = null;
+  let finishReason = null;
+  const usage = new UsageCapture();
   const toolCalls = new Map(); // index -> {id,type,function:{name,arguments}}
 
   sseEvents(text, (j) => {
     if (j.id) id = j.id;
     if (j.model) model = j.model;
     if (j.created) created = j.created;
-    if (j.usage) usage = j.usage;
+    usage.accept(j);
     const choice = j.choices?.[0];
     if (!choice) return;
     const d = choice.delta || {};
@@ -54,6 +56,6 @@ export function aggregate(text) {
   return {
     id, object: 'chat.completion', created, model,
     choices: [{ index: 0, message, finish_reason: finishReason || 'stop' }],
-    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, usage_estimated: true },
+    usage: usage.chatUsage(),
   };
 }

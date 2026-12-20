@@ -4,6 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 
 import { fromAnthropicRequest, toAnthropicResponse, AnthropicStream, countTokensEstimate, frame, ProtocolError } from '../src/anthropic.mjs';
 
@@ -385,8 +388,9 @@ test('count_tokens：非空文本估算、空输入为 0', () => {
 // E2E：本地代理 + mock 上游（覆盖路由/鉴权头/流式事件流/非流式/错误透传）
 // ---------------------------------------------------------------------------
 
-const MOCK_PORT = 19121;
+let MOCK_PORT = 0;
 const PROXY_PORT = 19122;
+const STATE_PATH = join(tmpdir(), `cnb2api-anthropic-models-${process.pid}.json`);
 const KEY = 'test-key-12345';
 
 const mockServer = http.createServer((req, res) => {
@@ -428,8 +432,9 @@ let proxy;
 
 test.before(async () => {
   await new Promise((r) => mockServer.listen(MOCK_PORT, '127.0.0.1', r));
+  MOCK_PORT = mockServer.address().port;
   proxy = spawn(process.execPath, ['src/server.mjs'], {
-    env: { ...process.env, PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}/upstream`, PROXY_PORT: String(PROXY_PORT) },
+    env: { ...process.env, PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}/upstream`, PROXY_PORT: String(PROXY_PORT), PROXY_CATALOG_DISABLED: '1', PROXY_MODELS_STATE: STATE_PATH },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const t0 = Date.now();
@@ -443,6 +448,7 @@ test.before(async () => {
 test.after(() => {
   proxy?.kill('SIGTERM');
   mockServer.close();
+  rmSync(STATE_PATH, { force: true });
 });
 
 function postMessages(body, headers = {}) {

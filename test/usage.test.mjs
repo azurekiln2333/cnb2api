@@ -30,6 +30,17 @@ test('record without usage counts request + error only', async () => {
   assert.equal(after.prompt, before.prompt);
 });
 
+test('partial attempts keep measured coverage separate from completion and errors', async () => {
+  const u = await mod();
+  const before = u.snapshot();
+  u.record({ prompt: 100, completion: 10, cache_hit: 80, credit: 0.25, partial_requests: 1 });
+  const after = u.snapshot();
+  assert.equal(after.totals.partial_requests - before.totals.partial_requests, 1);
+  assert.equal(after.totals.errors, before.totals.errors);
+  assert.equal(after.totals.credit - before.totals.credit, 0.25);
+  assert.equal(after.coverage.credit - before.coverage.credit, 1);
+});
+
 test('accounting contract: fields exist and remain non-empty', async () => {
   const u = await mod();
   const snap = u.snapshot();

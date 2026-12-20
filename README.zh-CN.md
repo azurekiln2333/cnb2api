@@ -171,20 +171,36 @@ npm run quota                 # 或: npx cnb2api-quota
 | `PROXY_KEY` | — (必填) | 客户端访问反代网关的 Bearer Token / x-api-key。 |
 | `CNB_TOKEN` | — (必填) | CNB 内网端点鉴权令牌，流水线环境自动注入。 |
 | `CNB_REPO_SLUG` | (内置) | 当前仓库 `org/repo`，流水线内置自动填充。 |
-| `PROXY_MODELS` | `deepseek-v4.1-flash,glm-5.3-flash,kimi-k3` | **兜底**模型列表：仅在尚未嗅探到真实上游模型名时用于 `/v1/models`。 |
+| `PROXY_MODELS` | `deepseek-v4.1-flash,glm-5.3-flash,kimi-k3` | **最末级兜底**模型列表：云端清单与嗅探都没有结果时才用于 `/v1/models`。 |
 | `PROXY_MODELS_STATE` | `models-state.json` | 嗅探到的模型名注册表的持久化路径，跨工作区重启保留。相对路径相对于运行目录解析。 |
+| `PROXY_UPSTREAM_MODE` | `auto` | 上游选择：`auto`（有 IDE 端点走 IDE，classic 兜底）/ `ide` / `classic`。非法值启动即拒。 |
+| `x-cnb2api-upstream-mode` *(请求头)* | — | 单次请求覆盖上面的启动默认值，仅作用于推理路由（`/v1/chat/completions`、`/v1/messages`）：`auto` / `ide` / `classic`，大小写不敏感。缺省或非法值回落 `PROXY_UPSTREAM_MODE`；工作区没有 IDE 端点时 `ide` 降级为 `classic`（绝不回 4xx）。 |
+| `x-cnb2api-upstream-mode-applied` *(响应头)* | — | 凡实际调用过上游的响应（成功或上游错误）都会带：`ide` / `classic`，表示真正产出该响应的上游；发生回退时为 `classic`。 |
+| `UPSTREAM_IDE_OVERRIDE` | (内置) | 覆盖 IDE 上游基址，默认取 `ACC_PRODUCT_CONFIG_V2.endpoint`。 |
+| `PROXY_CATALOG_ENDPOINT` | (内置) | 云端模型清单端点，默认取 `ACC_PRODUCT_CONFIG_V2.endpoint`。 |
+| `PROXY_CATALOG_TOKEN` | (内置) | 清单接口令牌，默认取同一份配置的 `authentication.attributes.token`。 |
+| `PROXY_CATALOG_REPOS` | (内置) | 清单接口的 `repos` 参数，默认取 `CNB_REPO_URL_HTTPS`。 |
+| `PROXY_CATALOG_REFRESH_MS` | `480000` | 清单刷新间隔（8 分钟，与 IDE 的缓存期一致）。非数字启动即拒。 |
+| `PROXY_CATALOG_STATE` | `catalog-state.json` | 清单缓存落盘路径（原子写入，重启先读缓存）。 |
+| `PROXY_CATALOG_DISABLED` | — | 置 `1` 关闭清单拉取（单元测试用，避免依赖真实网络）。 |
 | `PROXY_PORT` | `9001` | 服务监听端口。 |
 | `PROXY_UPSTREAM_TIMEOUT_MS` | `15000` | 上游连接首字节超时 (ms)。 |
 | `PROXY_IDLE_TIMEOUT_MS` | `300000` | 流式事件空闲超时看门狗 (ms)。 |
 | `REGISTER_URL` | — (可选) | 中继自注册 `/ops/register` 地址。 |
 | `REG_TOKEN` | — (可选) | 中继自注册鉴权密钥。 |
 
+按请求选择上游（配套控制面板用）：在 `/v1/chat/completions` 或 `/v1/messages`
+上带 `x-cnb2api-upstream-mode: ide|classic|auto` 即可指定单次请求走哪个上游；
+凡是实际调用过上游的响应都会带 `x-cnb2api-upstream-mode-applied: ide|classic`，
+调用方据此知道是哪个上游回的。上游 URL 不接受调用方传入——永远由本进程自己的
+环境变量推导（令牌不外泄）。
+
 ---
 
 ## 常见问题 (FAQ)
 
-**Q: 既然上游是 DeepSeek，为什么模型列表有 glm 和 kimi？**  
-A: `/v1/models` 是**自发现**的：CNB 网关没有列表接口，所以反代从每一次补全响应里嗅探网关回带的真实模型 id（例如 `deepseek-v4.1-flash`）并对外暴露，且持久化到磁盘跨重启保留。`PROXY_MODELS` 只是首个请求发生前的**兜底**列表——它保证各类客户端默认预设开箱即用，你也可以随时把它固化成 `/v1/models` 实际返回过的值。
+**Q: `/v1/models` 返回哪些模型？**  
+A: 三级优先：**云端清单 > 响应嗅探 > `PROXY_MODELS`**。云端清单来自 IDE 同源的 `GET {ACC_PRODUCT_CONFIG_V2.endpoint}/v3/config?repos=<仓库 URL>`，取 `data.agents[cli].models`（IDE 里能选的子集，本工作区 9 个），缓存 8 分钟并原子落盘到 `catalog-state.json`，重启先读缓存、后台定时刷新、失败只告警。之所以不能只靠嗅探：模型网关没有列表接口，它按请求里的 `model` 路由，响应回显的也只是你发过去的名字，所以嗅探只能确认「这个名能用」，拿不到完整清单。`PROXY_MODELS` 是最末级兜底，保证首个请求前客户端预设可用。
 
 **Q: 原生函数/工具调用（Tool Calls）支持怎么样？**  
 A: 完整原生支持。流式模式下支持 `input_json_delta` 增量合并，非流式模式下忠实聚合出标准的 `tool_calls` 结构。

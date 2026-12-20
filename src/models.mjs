@@ -1,17 +1,18 @@
 // 上游模型名嗅探注册表。
 //
 // 背景：CNB 的 AI 网关没有「列模型」接口（/-/ai/models 等一律 404），
-// 但每个 chat/completions 响应都会回显它真正路由到的模型名（如
-// deepseek-v4.1-flash）。因此唯一的真实来源是「读响应里的 model 字段」。
+// 它只是按请求里的 model 路由，响应也只回显你发过去的名字——所以嗅探只能
+// 确认「这个名字能用」，拿不到完整清单；完整清单在云端商品配置里（catalog.mjs）。
 //
-// 策略（纯被动，零额外请求，不主动测活）：
-//   - 每次转发成功的响应里观察到的 model 名登记进内存注册表（首见顺序去重）；
-//   - 新模型出现时落盘持久化，重启后先加载，避免冷启动丢历史；
-//   - GET /v1/models 优先返回嗅探到的真实名；尚未嗅探到任何名字时回退
-//     config.models（即 PROXY_MODELS，人工固化自 /v1/models 的历史返回值）。
+// 策略（三级优先，见 src/catalog.mjs）：
+//   1. 云端商品配置清单（IDE 同源的 9 个模型）——请求网关前就能确定，最准；
+//   2. 响应里嗅探到的 model 名（网关按请求路由，只回显你发过去的名字，
+//      所以它只能作为云端清单不可用时的次选）；
+//   3. config.models（PROXY_MODELS），首个请求发生前的兜底。
 import fs from 'node:fs';
 import { config } from './config.mjs';
 import { log } from './log.mjs';
+import { list as catalogList } from './catalog.mjs';
 
 /** @type {string[]} 首见顺序的去重上游模型名 */
 let observed = [];
@@ -57,14 +58,18 @@ export function observe(model) {
   persist();
 }
 
-// /v1/models 的模型列表：优先真实嗅探名，尚无样本时回退 PROXY_MODELS。
+// /v1/models 的模型列表：云端清单 > 嗅探名 > PROXY_MODELS。
 export function list() {
+  const fromCatalog = catalogList();
+  if (fromCatalog.length) return fromCatalog;
   if (!loaded) load();
   return observed.length ? [...observed] : [...config.models];
 }
 
-// 快照：供调试/测试观察注册表来源。
+// 快照：供调试/测试观察列表来源。
 export function snapshot() {
+  const fromCatalog = catalogList();
   if (!loaded) load();
-  return { source: observed.length ? 'upstream' : 'configured', observed: [...observed], fallback: [...config.models] };
+  const source = fromCatalog.length ? 'catalog' : observed.length ? 'upstream' : 'configured';
+  return { source, catalog: fromCatalog, observed: [...observed], fallback: [...config.models] };
 }

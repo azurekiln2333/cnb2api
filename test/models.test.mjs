@@ -14,6 +14,8 @@ process.env.CNB_TOKEN = 'test-token';
 process.env.CNB_REPO_SLUG = 'test/repo';
 process.env.PROXY_MODELS = 'fallback-a,fallback-b';
 process.env.PROXY_MODELS_STATE = STATE;
+// 单元测试不打真实云端接口，也不在仓库目录生成 catalog-state.json
+process.env.PROXY_CATALOG_DISABLED = '1';
 
 const models = await import('../src/models.mjs');
 
