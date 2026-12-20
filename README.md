@@ -171,20 +171,37 @@ npm run quota                 # or: npx cnb2api-quota
 | `PROXY_KEY` | — (required) | Bearer key / x-api-key sent by clients. Refuses to start if missing. |
 | `CNB_TOKEN` | — (required) | Upstream token injected by CNB pipeline environment. |
 | `CNB_REPO_SLUG` | (built-in) | `org/repo` used for upstream routing. Auto-filled by CNB. |
-| `PROXY_MODELS` | `deepseek-v4.1-flash,glm-5.3-flash,kimi-k3` | **Fallback** model ids for `/v1/models` — used only until a response reveals the real upstream model name. |
+| `PROXY_MODELS` | `deepseek-v4.1-flash,glm-5.3-flash,kimi-k3` | **Last-resort** model ids for `/v1/models` — only when neither the cloud catalog nor sniffing produced a list. |
 | `PROXY_MODELS_STATE` | `models-state.json` | Where the sniffed-model registry is persisted across workspace restarts. Relative paths resolve against the run dir. |
+| `PROXY_UPSTREAM_MODE` | `auto` | Upstream selection: `auto` (IDE when the endpoint exists, classic as fallback) / `ide` / `classic`. Invalid values refuse to boot. |
+| `x-cnb2api-upstream-mode` *(request header)* | — | Per-request override of the above, on inference routes (`/v1/chat/completions`, `/v1/messages`): `auto` / `ide` / `classic`, case-insensitive. Absent or unknown values fall back to `PROXY_UPSTREAM_MODE`. `ide` on a workspace without an IDE endpoint degrades to `classic` (never a 4xx). |
+| `x-cnb2api-upstream-mode-applied` *(response header)* | — | Set on every response that called the upstream (success or upstream error): `ide` or `classic` — the upstream that actually produced it, so a fallback reports `classic`. |
+| `UPSTREAM_IDE_OVERRIDE` | (built-in) | Overrides the IDE upstream base URL; defaults to `ACC_PRODUCT_CONFIG_V2.endpoint`. |
+| `PROXY_CATALOG_ENDPOINT` | (built-in) | Cloud model-catalog endpoint; defaults to `ACC_PRODUCT_CONFIG_V2.endpoint`. |
+| `PROXY_CATALOG_TOKEN` | (built-in) | Catalog token; defaults to `authentication.attributes.token` from the same config. |
+| `PROXY_CATALOG_REPOS` | (built-in) | `repos` parameter for the catalog call; defaults to `CNB_REPO_URL_HTTPS`. |
+| `PROXY_CATALOG_REFRESH_MS` | `480000` | Catalog refresh interval (8 minutes, matching the IDE cache TTL). Non-numeric values refuse to boot. |
+| `PROXY_CATALOG_STATE` | `catalog-state.json` | Catalog cache path (atomic writes, read back on boot). |
+| `PROXY_CATALOG_DISABLED` | — | Set to `1` to disable catalog fetching (unit tests). |
 | `PROXY_PORT` | `9001` | Listen port. |
 | `PROXY_UPSTREAM_TIMEOUT_MS` | `15000` | Upstream connect / first-byte timeout (ms). |
 | `PROXY_IDLE_TIMEOUT_MS` | `300000` | Per-stream idle watchdog (ms). |
 | `REGISTER_URL` | — (optional) | Relay `/ops/register` endpoint for self-registration. |
 | `REG_TOKEN` | — (optional) | Shared secret for self-registration. |
 
+Per-request upstream selection (used by the companion control panel): send
+`x-cnb2api-upstream-mode: ide|classic|auto` on `/v1/chat/completions` or
+`/v1/messages` to pick the upstream for that one request; every response that
+called the upstream carries `x-cnb2api-upstream-mode-applied: ide|classic` so
+the caller knows which one answered. URLs are never accepted from the caller —
+they are always derived from this process's own env.
+
 ---
 
 ## FAQ
 
-**Q: Why does the model list include glm and kimi when the backend is DeepSeek?**  
-A: `/v1/models` is **self-discovering**: the CNB gateway has no list endpoint, so the proxy learns the real model name from every completion response (the gateway echoes the resolved id, e.g. `deepseek-v4.1-flash`) and advertises that. `PROXY_MODELS` is only a fallback for the very first requests before anything has been sniffed — it exists so client presets that name glm/kimi keep working out of the box, and you can freeze it to whatever `/v1/models` has been returning.
+**Q: Which models does `/v1/models` return?**  
+A: Three-tier priority: **cloud catalog > response sniffing > `PROXY_MODELS`**. The catalog comes from the same endpoint the IDE uses — `GET {ACC_PRODUCT_CONFIG_V2.endpoint}/v3/config?repos=<repo URL>` — and we take `data.agents[cli].models` (the subset the IDE offers: 9 in this workspace). It is cached for 8 minutes, persisted atomically to `catalog-state.json`, reloaded on boot, refreshed in the background, and a failed refresh only warns. Sniffing alone can't do this: the gateway has no list endpoint, it routes by the `model` you send and echoes that same name back, so sniffing only proves "this name works". `PROXY_MODELS` is the last-resort list for client presets before the first request.
 
 **Q: Are native Tool Calls / Function Calling supported?**  
 A: Fully supported. In streaming mode, `input_json_delta` chunks are cleanly combined; in non-streaming mode, standard `tool_calls` structures are reassembled.

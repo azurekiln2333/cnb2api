@@ -13,6 +13,8 @@
 //   裁剪：请求侧 thinking/redacted_thinking 块丢弃（上游无对应概念）；响应侧
 //         reasoning_content → thinking 块回传；document/未知块降级占位符保序
 
+import { UsageCapture, captureUsage } from './usage-normalize.mjs';
+
 const STOP_REASON_MAP = {
   'stop': 'end_turn',
   'length': 'max_tokens',
@@ -234,7 +236,7 @@ function convertToolChoice(tc) {
 export function toAnthropicResponse(body, { model, requestId }) {
   const choice = body?.choices?.[0] || {};
   const msg = choice.message || {};
-  const usage = body.usage || {};
+  const usage = captureUsage(body);
 
   const content = [];
   if (msg.reasoning_content) content.push({ type: 'thinking', thinking: msg.reasoning_content });
@@ -259,10 +261,7 @@ export function toAnthropicResponse(body, { model, requestId }) {
     content,
     stop_reason: STOP_REASON_MAP[choice.finish_reason] || 'end_turn',
     stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens || 0,
-      output_tokens: usage.completion_tokens || 0,
-    },
+    usage: usage.messagesUsage(),
   };
 }
 
@@ -287,7 +286,7 @@ export class AnthropicStream {
     // tool_calls 按 OpenAI 的 index 分块
     this.openBlocks = new Map();
     this.stopReason = null;
-    this.usage = null;
+    this.usage = new UsageCapture();
     this.out = []; // 待发送的 {event, data} 序列
   }
 
@@ -307,12 +306,12 @@ export class AnthropicStream {
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: { input_tokens: 0, output_tokens: 0 },
+          usage: { input_tokens: 0, output_tokens: 0, usage_estimated: true },
         },
       }));
       this.out.push(evt('ping', { type: 'ping' }));
     }
-    if (chunk.usage) this.usage = chunk.usage; // 末尾 chunk 约定带 usage
+    this.usage.accept(chunk);
 
     const choice = chunk.choices?.[0];
     if (!choice) return this.out; // usage-only 末 chunk 也要保证调用方可安全展开
@@ -343,7 +342,7 @@ export class AnthropicStream {
     this.out.push(evt('message_delta', {
       type: 'message_delta',
       delta: { stop_reason: STOP_REASON_MAP[this.stopReason] || 'end_turn', stop_sequence: null },
-      usage: { output_tokens: this.usage?.completion_tokens || 0 },
+      usage: this.usage.messagesUsage(),
     }));
     this.out.push(evt('message_stop', { type: 'message_stop' }));
     return [...head, ...this.out];

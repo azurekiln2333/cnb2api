@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { rmSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const MOCK_PORT = 19101;
 const PROXY_PORT = 19102;
@@ -23,6 +24,29 @@ const mockServer = http.createServer((req, res) => {
   req.on('end', () => {
     const parsed = JSON.parse(body);
     upstreamState.lastBody = parsed; // 捕获打向上游的出站请求体（剥除类断言用）
+
+    if (['mock-cache-usage', 'mock-usage-abort', 'mock-usage-client-cancel'].includes(parsed.model)) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }], usage: {
+        prompt_tokens: 4007, completion_tokens: 100, cache_read_input_tokens: 0,
+        prompt_tokens_details: { cached_tokens: 3840 }, prompt_cache_write_tokens: 20,
+        prompt_cache_miss_tokens: 167, credit: 0.25,
+      } })}\n\n`);
+      if (parsed.model === 'mock-usage-abort') {
+        setTimeout(() => res.destroy(), 30);
+        return;
+      }
+      if (parsed.model === 'mock-usage-client-cancel') return;
+      res.write(`data: ${JSON.stringify({ usage: { completion_tokens: 110 } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ billing_usage: { credit: 0.25 } })}\n\n`);
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    if (parsed.model === 'mock-missing-usage') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\n`);
+      return;
+    }
 
     if (parsed.model === 'mock-500') {
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -90,8 +114,8 @@ async function waitPort(port, timeoutMs = 5000) {
 
 function startProxy(env = {}) {
   return spawn(process.execPath, ['src/server.mjs'], {
-    cwd: new URL('..', import.meta.url).pathname,
-    env: { ...process.env, PROXY_PORT: String(PROXY_PORT), PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}`, PROXY_UPSTREAM_TIMEOUT_MS: '400', PROXY_IDLE_TIMEOUT_MS: '400', PROXY_MODELS_STATE: STATE_PATH, ...env },
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { ...process.env, PROXY_PORT: String(PROXY_PORT), PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}`, PROXY_UPSTREAM_TIMEOUT_MS: '400', PROXY_IDLE_TIMEOUT_MS: '400', PROXY_MODELS_STATE: STATE_PATH, PROXY_CATALOG_DISABLED: '1', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -341,6 +365,76 @@ test('usage endpoint requires auth', async () => {
   assert.ok([401, 429].includes(r.status), `expected 401/429, got ${r.status}`);
 });
 
+test('Chat JSON and SSE request usage and retain cache/credit coverage across split blocks', async () => {
+  for (const stream of [false, true]) {
+    const before = await (await fetch(`http://127.0.0.1:${PROXY_PORT}/usage`, { headers: { Authorization: `Bearer ${KEY}` } })).json();
+    const response = await chat({ model: 'mock-cache-usage', messages: [{ role: 'user', content: 'hi' }], stream,
+      stream_options: { include_usage: false, custom_option: true } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.equal(upstreamState.lastBody.stream_options.include_usage, true);
+    assert.equal(upstreamState.lastBody.stream_options.custom_option, true);
+    if (!stream) {
+      const value = JSON.parse(body).usage;
+      assert.equal(value.prompt_tokens, 4007);
+      assert.equal(value.completion_tokens, 110);
+      assert.equal(value.prompt_cache_hit_tokens, 3840);
+      assert.equal(value.credit, 0.25);
+    } else assert.match(body, /billing_usage/);
+    const after = await (await fetch(`http://127.0.0.1:${PROXY_PORT}/usage`, { headers: { Authorization: `Bearer ${KEY}` } })).json();
+    assert.equal(after.schema_version, 2);
+    assert.equal(after.totals.partial_requests, before.totals.partial_requests);
+    for (const [field, expected] of Object.entries({ prompt: 4007, completion: 110, cache_hit: 3840,
+      cache_miss: 167, cache_write: 20, credit: 0.25 })) {
+      assert.equal(after.totals[field] - before.totals[field], expected, field);
+      assert.equal(after.coverage[field] - before.coverage[field], 1, `${field} coverage`);
+    }
+  }
+});
+
+test('missing provider usage does not increment any reporting coverage', async () => {
+  const before = await (await fetch(`http://127.0.0.1:${PROXY_PORT}/usage`, { headers: { Authorization: `Bearer ${KEY}` } })).json();
+  const response = await chat({ model: 'mock-missing-usage', messages: [{ role: 'user', content: 'hi' }], stream: false });
+  assert.equal((await response.json()).usage.usage_estimated, true);
+  const after = await (await fetch(`http://127.0.0.1:${PROXY_PORT}/usage`, { headers: { Authorization: `Bearer ${KEY}` } })).json();
+  assert.equal(after.totals.requests, before.totals.requests + 1);
+  assert.deepEqual(after.coverage, before.coverage);
+});
+
+test('interrupted Chat retains observed usage and marks both response modes partial', async () => {
+  for (const stream of [false, true]) {
+    const before = await usageTotals();
+    const response = await chat({ model: 'mock-usage-abort', messages: [{ role: 'user', content: 'hi' }], stream });
+    assert.equal(response.status, stream ? 200 : 504);
+    await response.text();
+    const after = await usageTotals();
+    assert.equal(after.prompt - before.prompt, 4007);
+    assert.equal(after.completion - before.completion, 100);
+    assert.equal(after.cache_hit - before.cache_hit, 3840);
+    assert.equal(after.credit - before.credit, 0.25);
+    assert.equal(after.partial_requests - before.partial_requests, 1);
+    assert.equal(after.errors - before.errors, 1);
+  }
+});
+
+test('client cancellation preserves reported usage and marks partial without an error', async () => {
+  const before = await usageTotals();
+  const response = await chat({ model: 'mock-usage-client-cancel', messages: [], stream: true });
+  const reader = response.body.getReader();
+  await reader.read();
+  await reader.cancel();
+  let after;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    after = await usageTotals();
+    if (after.requests > before.requests) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(after.prompt - before.prompt, 4007);
+  assert.equal(after.credit - before.credit, 0.25);
+  assert.equal(after.partial_requests - before.partial_requests, 1);
+  assert.equal(after.errors, before.errors);
+});
+
 async function usageTotals() {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/usage`, { headers: { Authorization: `Bearer ${KEY}` } });
   assert.equal(r.status, 200);
@@ -419,10 +513,78 @@ test('reasoning_effort 出站剥除（真机教训：触发上游 thinking 变�
 
 test('超时环境变量非法值 → 启动即拒（fail-fast，回归：NaN 曾使 setTimeout 按 0ms 触发、每条流瞬间 abort）', async () => {
   const bad = spawn(process.execPath, ['src/server.mjs'], {
-    cwd: new URL('..', import.meta.url).pathname,
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: { ...process.env, PROXY_PORT: String(PROXY_PORT + 1), PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}`, PROXY_IDLE_TIMEOUT_MS: 'abc' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const code = await new Promise((r) => bad.on('exit', (c) => r(c)));
   assert.equal(code, 1, 'must refuse to start with a non-numeric timeout');
+});
+
+// ---------------------------------------------------------------------------
+// 上游回退：主上游返回 404（路由/端点不可用）时，同一请求重发到回退上游。
+// 两个 mock + 一个独立代理实例，互不干扰上面的用例。
+// ---------------------------------------------------------------------------
+const PRIMARY_404_PORT = 19103;
+const FALLBACK_OK_PORT = 19104;
+const FALLBACK_PROXY_PORT = 19105;
+
+const primary404 = http.createServer((req, res) => {
+  req.resume();
+  req.on('end', () => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'mock primary gone' } }));
+  });
+});
+
+const fallbackState = { hit: 0, body: null };
+const fallbackOk = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    fallbackState.hit += 1;
+    fallbackState.body = JSON.parse(body);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ model: 'fallback-model', choices: [{ index: 0, delta: { content: 'from-fallback' } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } })}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+});
+
+test('上游回退：主上游 404 → 自动重发到回退上游并正常返回内容', async () => {
+  await new Promise((r) => primary404.listen(PRIMARY_404_PORT, r));
+  await new Promise((r) => fallbackOk.listen(FALLBACK_OK_PORT, r));
+  const p = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: {
+      ...process.env,
+      PROXY_PORT: String(FALLBACK_PROXY_PORT),
+      PROXY_KEY: KEY,
+      CNB_REPO_SLUG: 'test/repo',
+      CNB_TOKEN: 'test-token',
+      UPSTREAM_OVERRIDE: `http://127.0.0.1:${PRIMARY_404_PORT}`,
+      UPSTREAM_FALLBACK_OVERRIDE: `http://127.0.0.1:${FALLBACK_OK_PORT}`,
+      PROXY_CATALOG_DISABLED: '1',
+      PROXY_MODELS_STATE: join(tmpdir(), `cnb2api-models-fallback-${process.pid}.json`),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    await waitPort(FALLBACK_PROXY_PORT);
+    const r = await fetch(`http://127.0.0.1:${FALLBACK_PROXY_PORT}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+    });
+    assert.equal(r.status, 200, 'fallback response should be served transparently');
+    const j = await r.json();
+    assert.equal(j.choices[0].message.content, 'from-fallback');
+    assert.equal(fallbackState.hit, 1, 'fallback upstream should be hit exactly once');
+    assert.equal(fallbackState.body.stream, true, 'retry must reuse the same (stream-forced) body');
+  } finally {
+    p.kill('SIGTERM');
+    primary404.close();
+    fallbackOk.close();
+  }
 });

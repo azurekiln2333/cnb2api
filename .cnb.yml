@@ -5,75 +5,17 @@
 #     CNB_TOKEN, no long-lived token is ever stored anywhere).
 #  2. `$: vscode` — the cloud workspace that runs the actual proxy.
 #
-# Required pipeline env. Fastest path: fork this repo **private** and inline
-# PROXY_KEY below (safe inside your own private repo). Cleaner path: keep the
-# secrets in a private CNB secrets repo and pull them via `imports:`.
-#   PROXY_KEY    API key your clients send (Bearer).  <-- the one value you must set
+# Shared secrets import: change xxxxx in this ONE URL to your config directory.
+# Both pipelines below reuse this declaration; keep account settings in the
+# remote proxy.yml, without an outer env: key.
+#   PROXY_KEY    API key for this workspace (match the account in the panel).
 #   REG_TOKEN    shared secret between start.sh and the relay's /ops/register.
 #   REGISTER_URL full URL of the relay registration endpoint, e.g.
 #                https://ai.example.com/ops/register  (optional; empty = skip)
-
-# ---------------------------------------------------------------------------
-# Keepalive: ensure the vscode workspace is alive and reachable via the fixed
-# domain. Uses the pipeline's temporary CNB_TOKEN (auto-issued per run).
-# This block lives under the `main:` branch key — if your default branch is
-# not `main`, rename the key (or your branch) or the cron never fires.
-# NOTE ON CRON DORMANCY: Most CI platforms (including CNB) may pause recurring
-# cron schedules if a repository has no git commits for several consecutive days.
-# To prevent dormancy, occasionally push a commit or pair this with the external
-# fallback watchdog in `deploy/cnb-watchdog.sh` on your relay host.
-# Set REPO automatically: CNB_REPO_SLUG is a built-in variable (org/repo) present
-# in every pipeline, so the keepalive needs no per-user edits. Uncomment FIXED
-# with your fixed-domain health URL to enable the HTTP probe + fake-death
-# recovery (unset = status checks only).
-# ---------------------------------------------------------------------------
-main:
-  "crontab: */5 * * * *":
-    - name: keepalive
-      docker:
-        image: cnbcool/default-dev-env:latest
-      # imports:
-      #   - https://cnb.cool/YOUR_ORG/your-secrets-repo/-/blob/main/proxy.yml
-      env:
-        REPO: $CNB_REPO_SLUG
-        #FIXED: https://ai.example.com/health
-      stages:
-        - name: ensure-workspace
-          script: |
-            set -uo pipefail
-            API="https://api.cnb.cool"
-            CODE=$(curl -s --max-time 20 -o /tmp/l.json -w '%{http_code}' "$API/workspace/list?slug=$REPO" -H "Authorization: Bearer $CNB_TOKEN")
-            echo "list http=$CODE"
-            if [ "$CODE" != "200" ]; then echo "DEGRADED: list http $CODE"; exit 0; fi
-            RUNNING=$(jq -r '[(.list // .data // [])[]? | select(.status=="running")][0].sn // empty' /tmp/l.json 2>/dev/null || true)
-            if [ -z "$RUNNING" ]; then
-              echo "no running workspace -> start"
-              curl -s --max-time 60 -X POST "$API/$REPO/-/workspace/start" -H "Authorization: Bearer $CNB_TOKEN" -H "Content-Type: application/json" -d '{"branch":"main"}' | head -c 200; echo
-              exit 0
-            fi
-            echo "running sn=$RUNNING"
-            # Fixed-domain probe (optional): two failed rounds -> try re-register -> then recycle
-            if [ -z "${FIXED:-}" ]; then echo "no FIXED url configured, workspace is running; done"; exit 0; fi
-            H1=$(curl -s --max-time 15 "$FIXED" || true)
-            case "$H1" in *'"status":"ok"'*) echo "fixed domain healthy, nothing to do"; exit 0 ;; esac
-            echo "fixed domain failed, rechecking in 60s"
-            sleep 60
-            H2=$(curl -s --max-time 15 "$FIXED" || true)
-            case "$H2" in *'"status":"ok"'*) echo "recovered on retry, nothing to do"; exit 0 ;; esac
-            # Re-register fallback: if boot-time self-registration failed, pull the
-            # PROXY_URI from the runner log and register again.
-            LOGURI=$(curl -s --max-time 30 "$API/$REPO/-/build/runner/download/log/${RUNNING}-001" -H "Authorization: Bearer $CNB_TOKEN" | grep -o 'PROXY_URI=[^ ]*' | head -1 | cut -d= -f2)
-            if [ -n "$LOGURI" ] && [ -n "${REG_TOKEN:-}" ] && [ -n "${REGISTER_URL:-}" ]; then
-              echo "re-register from runner log: $LOGURI"
-              curl -s --max-time 15 -X POST "$REGISTER_URL" -H "X-Reg-Token: $REG_TOKEN" -H "Content-Type: application/json" -d "{\"uri\":\"$LOGURI\"}" | head -c 120; echo
-              sleep 10
-              H3=$(curl -s --max-time 15 "$FIXED" || true)
-              case "$H3" in *'"status":"ok"'*) echo "recovered via re-register, nothing to do"; exit 0 ;; esac
-            fi
-            echo "still failing -> fake-death recovery: stop + start $RUNNING"
-            curl -s --max-time 30 -X POST "$API/workspace/stop" -H "Authorization: Bearer $CNB_TOKEN" -H "Content-Type: application/json" -d "{\"sn\":\"$RUNNING\"}" | head -c 120; echo
-            sleep 5
-            curl -s --max-time 60 -X POST "$API/$REPO/-/workspace/start" -H "Authorization: Bearer $CNB_TOKEN" -H "Content-Type: application/json" -d '{"branch":"main"}' | head -c 200; echo
+#   FIXED        optional health URL (leave empty for account-pool deployments).
+# Do not define the same settings in an inline env: block: it overrides imports.
+.proxy-imports: &proxy-imports
+  - https://cnb.cool/azurekiln/cnb2api-secrets/-/blob/main/$CNB_REPO_SLUG/proxy.yml
 
 # ---------------------------------------------------------------------------
 # The workspace itself.
@@ -84,15 +26,7 @@ $:
   vscode:
     - docker:
         image: cnbcool/default-dev-env:latest
-      # Fastest path (private fork): inline your key here — safe in your own
-      # private repo. Generate one with `openssl rand -hex 24`; do NOT ship the
-      # placeholder. Cleaner path: DELETE this whole env: block (both lines) and
-      # uncomment imports: below — env overrides imports, so a leftover inline
-      # PROXY_KEY would silently shadow the one from your secrets repo.
-      env:
-        PROXY_KEY: "sk-set-your-own-long-random-key"
-      # imports:
-      #   - https://cnb.cool/YOUR_ORG/your-secrets-repo/-/blob/main/proxy.yml
+      imports: *proxy-imports
       runner:
         cpus: 2
       services:

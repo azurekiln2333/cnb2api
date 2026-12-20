@@ -1,11 +1,12 @@
 // http server + 路由
 import http from 'node:http';
-import { config } from './config.mjs';
+import { config, resolveUpstream, UPSTREAM_MODES } from './config.mjs';
 import { checkAuth } from './auth.mjs';
 import { forward } from './proxy.mjs';
 import { log, newReqId } from './log.mjs';
 import { snapshot as usageSnapshot } from './usage.mjs';
 import { list as listModels } from './models.mjs';
+import { start as startCatalog, ensure as ensureCatalog } from './catalog.mjs';
 import { fromAnthropicRequest, toAnthropicResponse, AnthropicStream, countTokensEstimate, frame, ProtocolError } from './anthropic.mjs';
 
 function send(res, status, body, extraHeaders = {}) {
@@ -88,6 +89,23 @@ async function readJsonBody(req, res, reqId, { envelope = false } = {}) {
   return parsed;
 }
 
+// 读请求头 x-cnb2api-upstream-mode，解析成本次请求的上游。
+// 大小写不敏感、两端空白剥除；缺省或非法值 → 启动默认（今天的行为，不报错）。
+// ide 而工作区没有 ideUrl → 退化为 classic + warn（绝不 4xx：面板会把账号打进冷却）。
+function pickUpstream(req, reqId) {
+  const raw = String(req.headers['x-cnb2api-upstream-mode'] || '').trim().toLowerCase();
+  if (!raw) return resolveUpstream(config.upstreamMode);
+  if (!UPSTREAM_MODES.includes(raw)) {
+    log.warn(reqId, 'unknown upstream mode header, using default', { value: raw.slice(0, 32), default: config.upstreamMode });
+    return resolveUpstream(config.upstreamMode);
+  }
+  const picked = resolveUpstream(raw);
+  if (raw === 'ide' && picked.mode !== 'ide') {
+    log.warn(reqId, 'ide upstream unavailable (no IDE endpoint), degrading to classic', {});
+  }
+  return picked;
+}
+
 async function handleChatCompletions(req, res, reqId) {
   const auth = checkAuth(req);
   if (!auth.ok) return sendAuthFailure(res, auth, reqId, req.url);
@@ -96,7 +114,7 @@ async function handleChatCompletions(req, res, reqId) {
   if (parsed === null) return;
 
   const wantStream = parsed.stream === true;
-  const out = await forward({ reqId, payload: parsed, wantStream, res });
+  const out = await forward({ reqId, payload: parsed, wantStream, res, upstream: pickUpstream(req, reqId) });
   if (out.handled) return; // 流式：proxy.mjs 已写完响应
   return send(res, out.status, out.body);
 }
@@ -105,7 +123,7 @@ const server = http.createServer(async (req, res) => {
   const reqId = newReqId();
   const started = Date.now();
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-api-key');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-api-key, x-cnb2api-upstream-mode');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 
   try {
@@ -129,7 +147,9 @@ const server = http.createServer(async (req, res) => {
       // 模型列表需要鉴权（key 不对同样计失败）；health 保持免鉴权供探测
       const auth = checkAuth(req);
       if (!auth.ok) return sendAuthFailure(res, auth, reqId, req.url);
-      // 优先返回嗅探到的上游真实模型名；尚无样本时回退 PROXY_MODELS（见 models.mjs）
+      // 云端清单 > 嗅探名 > PROXY_MODELS（见 models.mjs）。冷启动时清单还没回来，
+      // 最多等 2s，避免客户端第一眼看到兜底列表。
+      await ensureCatalog(2000);
       return send(res, 200, { object: 'list', data: listModels().map((id) => ({ id, object: 'model', owned_by: 'cnb' })) });
     }
 
@@ -177,7 +197,7 @@ const server = http.createServer(async (req, res) => {
         response: (body) => toAnthropicResponse(body, { model: clientModel, requestId }),
       };
 
-      const out = await forward({ reqId, payload: openaiPayload, wantStream, res, transform });
+      const out = await forward({ reqId, payload: openaiPayload, wantStream, res, transform, upstream: pickUpstream(req, reqId) });
       if (out.handled) return; // 流式已写完
       // 非流式：成功 → Messages；上游错误 → 包 Anthropic error envelope
       if (out.status >= 400) return send(res, out.status, anthropicError(out.status, out.body));
@@ -193,8 +213,17 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+startCatalog(); // 先读缓存再后台刷新，不阻塞监听
+
 server.listen(config.port, '0.0.0.0', () => {
-  log.info('-', 'listening', { port: config.port, upstream: config.upstreamUrl, models: config.models });
+  log.info('-', 'listening', {
+    port: config.port,
+    upstream: config.upstreamUrl,
+    upstreamMode: config.upstreamMode,
+    upstreamApplied: resolveUpstream(config.upstreamMode).mode,
+    fallback: config.upstreamFallbackUrl || null,
+    models: config.models,
+  });
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {

@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 models-state.json
 models-state.json.tmp
+catalog-state.json
+catalog-state.json.tmp
+/proxy/
